@@ -163,9 +163,8 @@ jobs:
         env:
           GRDB_VERSION: ${{ matrix.grdb-version }}
         run: |
-          if [ "$GRDB_VERSION" = "latest" ]; then
-            swift package resolve
-          else
+          swift package resolve
+          if [ "$GRDB_VERSION" != "latest" ]; then
             swift package resolve GRDB.swift --version "$GRDB_VERSION"
           fi
 
