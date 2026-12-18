@@ -193,9 +193,10 @@ try SQLiteVector.register(on: db)
 
 ## Important Notes
 
-- **Streaming scan ordering**: The 3-argument `vector_full_scan(table, column, query)` emits rows in scan order, not sorted by distance. Always add `ORDER BY v.distance` when filtering with `WHERE` and `LIMIT`.
+- **Streaming scan ordering**: The 3-argument `vector_full_scan(table, column, query)` emits rows in scan order, not sorted by distance. Prefer `db.vectorFullScan(Record.self, ..., where: ..., limit: ...)` or explicitly add `ORDER BY v.distance` when filtering with `WHERE` and `LIMIT`.
 - **Quantization default**: `QuantizeOptions` defaults to `.int8` because `UINT8` shifts non-negative vectors and degrades cosine similarity recall.
 - **Initialization timing**: Call `initVector` after migrations create the target table, not inside `prepareDatabase` before migrations run.
+- **Changing quantization type on a live `DatabasePool`**: `vector_init` caches per-connection metadata idempotently. If you re-quantize a table with a different `QuantizationType` (for example `.int8` to `.turbo4`), reopen pooled reader connections before calling `preloadQuantizedVector` or `vectorQuantizeScan`.
 - **`ValueObservation`**: Avoid wrapping `vector_full_scan` or `vector_quantize_scan` directly inside GRDB `ValueObservation`; SQLite virtual table region tracking falls back conservatively and may re-run scans on unrelated writes.
 
 ## Development & Verification
@@ -210,6 +211,55 @@ xcodebuild build -scheme GRDBVector -destination 'generic/platform=iOS' CODE_SIG
 # iOS Simulator universal build (arm64 + x86_64)
 xcodebuild build -scheme GRDBVector -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
+
+## Benchmarks
+
+A standalone zero-dependency benchmark package lives in [Benchmarks/](Benchmarks/) so downstream consumers of `GRDBVector` incur no extra dependencies. Run it in Release mode:
+
+```bash
+# Default run (10,000 × 384-dim vectors, file-backed WAL, Recall@10, DatabasePool concurrency)
+swift run --package-path Benchmarks -c release GRDBVectorBench
+
+# Custom scale, JSON export, and baseline comparison
+swift run --package-path Benchmarks -c release GRDBVectorBench --rows 50000 --dim 384 --json baseline.json
+swift run --package-path Benchmarks -c release GRDBVectorBench --rows 50000 --dim 384 --compare baseline.json
+```
+
+### Reference Results (10,000 × 384-dim, Apple Silicon 10-core NEON, File-backed WAL)
+
+Measured in `-c release` with deterministic clustered normalized vectors (`seed=20261218`, `k=10`, after `PRAGMA wal_checkpoint(TRUNCATE)`):
+
+| Scenario | Build / Quantize (ms) | p50 (ms) | p95 (ms) | QPS | Recall@10 | Quant Mem (MB) | DB Size (MB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `float32_exact` | 235.4 | 5.99 | 7.72 | 156.1 | 1.000 | 0.00 | 19.75 |
+| `float32_filtered_25pct` | — | 7.28 | 12.83 | 124.8 | — | 0.00 | 19.75 |
+| `float16_exact` | 59.0 | 2.74 | 3.02 | 358.1 | 1.000 | 0.00 | 7.97 |
+| `int8_disk` | 23.3 | 1.03 | 1.90 | 800.9 | 0.960 | 3.74 | 23.49 |
+| `int8_preloaded` | 27.7 | 0.33 | 0.41 | 2,911.8 | 0.960 | 3.74 | 23.49 |
+| `turbo4_preloaded` | 70.4 | 0.87 | 0.98 | 1,137.0 | 0.860 | 1.95 | 23.49 |
+| `turbo3_preloaded` | 73.6 | 1.94 | 2.21 | 509.7 | 0.723 | 1.49 | 23.49 |
+| `turbo2_preloaded` | 47.0 | 0.38 | 0.46 | 2,547.4 | 0.560 | 1.03 | 23.49 |
+
+#### `DatabasePool` Concurrency (Pre-warmed Readers)
+
+| Scenario | Readers | Writer | Read p50 (ms) | Read p95 (ms) | Aggregate QPS | Write p50 (ms) |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| `int8_preloaded` | 1 | no | 0.34 | 0.58 | 1,875 | — |
+| `int8_preloaded` | 4 | no | 0.36 | 1.57 | 3,945 | — |
+| `int8_preloaded` | 8 | no | 0.34 | 0.97 | **12,438** | — |
+| `int8_disk` | 1 | no | 0.61 | 2.79 | 879 | — |
+| `int8_disk` | 4 | no | 0.77 | 1.39 | 3,443 | — |
+| `int8_disk` | 8 | no | 6.30 | 46.97 | 562 | — |
+| `mixed_4r_1w_f32` | 4 | yes | 22.89 | 37.98 | 165 | 0.01 |
+
+`VectorEncoding` microbenchmarks (`normalized`, `encodeFloat32`/`decodeFloat32`, `encodeFloat16`/`decodeFloat16`) run in **0.12–0.24 µs/op** (4M–8.5M ops/sec) at 384–768 dimensions and are negligible relative to query latency.
+
+### Choosing a Storage & Quantization Mode
+
+- **Best all-around (10K–100K+ vectors)**: **`INT8` quantization** — 18× faster than `FLOAT32` exact when preloaded (0.33 ms, 0.960 Recall@10) with minimal memory overhead; skip `preloadQuantizedVector` on tight mobile memory budgets (`int8_disk` still runs at ~1 ms).
+- **Exact recall without managing quantization**: **`FLOAT16` storage** — 2.2× faster and 60% smaller on disk than `FLOAT32` while preserving 1.000 Recall@10 at 10K scale.
+- **Tight memory at large scale**: **`TURBO4`** halves quantized memory vs `INT8` (0.860 Recall@10). Avoid **`TURBO3`** (non-byte-aligned unpacking makes it slower than `TURBO4`), and pair **`TURBO2`** with exact reranking if recall matters.
+- **High-concurrency `DatabasePool`**: Preload quantized vectors (`preloadQuantizedVector`) for near-linear multi-core scaling (12.4K QPS at 8 readers); for disk-backed quantized scans, keep `maximumReaderCount` modest (~4) to avoid VFS page contention.
 
 ## License
 
