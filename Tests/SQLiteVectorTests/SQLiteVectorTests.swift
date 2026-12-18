@@ -29,10 +29,18 @@ struct SQLiteVectorTests {
         #endif
     }
 
-    @Test("Registering on nil pointer throws missingConnection")
+    @Test("Registering on nil pointer throws typed SQLiteVectorError.missingConnection")
     func registerNilConnectionThrows() {
         #expect(throws: SQLiteVectorError.missingConnection) {
             try SQLiteVector.register(on: nil)
+        }
+
+        do {
+            try SQLiteVector.register(on: nil)
+            Issue.record("Expected missingConnection error")
+        } catch {
+            let typed: SQLiteVectorError = error
+            #expect(typed == .missingConnection)
         }
     }
 
@@ -136,6 +144,7 @@ struct SQLiteVectorTests {
 
         #expect(VectorEncoding.normalized([]).isEmpty)
         #expect(VectorEncoding.normalized([0.0, 0.0]) == [0.0, 0.0])
+        #expect(VectorEncoding.normalized([.infinity, 1.0]) == [.infinity, 1.0])
         #expect(VectorEncoding.encodeFloat32([]).isEmpty)
         #expect(VectorEncoding.encodeFloat16([]).isEmpty)
         #expect(VectorEncoding.decodeFloat32(Data()).isEmpty)
@@ -184,13 +193,25 @@ struct SQLiteVectorTests {
         }
     }
 
-    @Test("Option strings serialize expected keys and defaults")
-    func optionFormatting() {
+    @Test("Option strings serialize expected keys, defaults, CaseIterable, and Codable")
+    func optionFormatting() throws {
         let defaultOpts = VectorOptions(dimension: 128)
         #expect(defaultOpts.sqlOptionString == "type=FLOAT32,dimension=128,distance=COSINE")
 
-        let opts = VectorOptions(dimension: 384, type: .float32, distance: .cosine, normalized: true)
-        #expect(opts.sqlOptionString == "type=FLOAT32,dimension=384,distance=COSINE,normalized=1")
+        let opts = VectorOptions(dimension: 384, type: .float32, distance: .cosine, normalized: true, maxMemoryMB: 32)
+        #expect(opts.sqlOptionString == "type=FLOAT32,dimension=384,distance=COSINE,normalized=1,max_memory=32MB")
+
+        #expect(VectorType.allCases.count == 6)
+        #expect(DistanceMetric.allCases.count == 6)
+        #expect(QuantizationType.allCases.count == 6)
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(VectorOptions.self, from: encoder.encode(opts)) == opts)
+        let qOpts = QuantizeOptions(type: .turbo4, maxMemoryMB: 16)
+        #expect(try decoder.decode(QuantizeOptions.self, from: encoder.encode(qOpts)) == qOpts)
+        let sampleMatch = VectorMatch(rowid: 7, distance: 0.25)
+        #expect(try decoder.decode(VectorMatch.self, from: encoder.encode(sampleMatch)) == sampleMatch)
 
         let allTypes: [(VectorType, String)] = [
             (.float32, "FLOAT32"),
@@ -233,7 +254,6 @@ struct SQLiteVectorTests {
             #expect(QuantizeOptions(type: qType).sqlOptionString == "qtype=\(raw)")
         }
 
-        let qOpts = QuantizeOptions(type: .turbo4, maxMemoryMB: 16)
         #expect(qOpts.sqlOptionString == "qtype=TURBO4,max_memory=16MB")
 
         let matchA = VectorMatch(rowid: 42, distance: 0.125)

@@ -5,7 +5,7 @@ public enum VectorEncoding {
     public static func normalized(_ values: [Float]) -> [Float] {
         guard !values.isEmpty else { return [] }
         let sumSq = vDSP.sumOfSquares(values)
-        guard sumSq > 0 else { return values }
+        guard sumSq > 0, sumSq.isFinite else { return values }
         let norm = sqrt(sumSq)
         return vDSP.divide(values, norm)
     }
@@ -52,9 +52,8 @@ public enum VectorEncoding {
     public static func decodeFloat16(_ data: Data) -> [Float] {
         let count = data.count / MemoryLayout<UInt16>.stride
         guard count > 0 else { return [] }
-        var output = [Float](repeating: 0, count: count)
-        data.withUnsafeBytes { srcRaw in
-            output.withUnsafeMutableBufferPointer { dstPtr in
+        return [Float](unsafeUninitializedCapacity: count) { dstPtr, initializedCount in
+            data.withUnsafeBytes { srcRaw in
                 var src = vImage_Buffer(
                     data: UnsafeMutableRawPointer(mutating: srcRaw.baseAddress),
                     height: 1,
@@ -69,7 +68,7 @@ public enum VectorEncoding {
                 )
                 vImageConvert_Planar16FtoPlanarF(&src, &dst, 0)
             }
+            initializedCount = count
         }
-        return output
     }
 }

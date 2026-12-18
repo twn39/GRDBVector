@@ -23,23 +23,23 @@ public enum SQLiteVector {
     // Serializes upstream global dispatch-table and mutex setup across concurrent pool connections.
     private static let registrationLock = OSAllocatedUnfairLock()
 
-    public static func register(on connection: OpaquePointer?) throws {
+    public static func register(on connection: OpaquePointer?) throws(SQLiteVectorError) {
         guard let connection else {
-            throw SQLiteVectorError.missingConnection
+            throw .missingConnection
         }
-        registrationLock.lock()
-        defer { registrationLock.unlock() }
 
+        registrationLock.lock()
         var errMsg: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_vector_init(connection, &errMsg, nil)
+        registrationLock.unlock()
+
         defer {
             if let errMsg {
                 sqlite3_free(errMsg)
             }
         }
         guard rc == SQLITE_OK else {
-            let message = errMsg.map { String(cString: $0) }
-            throw SQLiteVectorError.registrationFailed(code: rc, message: message)
+            throw .registrationFailed(code: rc, message: errMsg.map { String(cString: $0) })
         }
     }
 }

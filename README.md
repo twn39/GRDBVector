@@ -89,7 +89,27 @@ try dbQueue.write { db in
 
 ### Combining Vector Search with SQL Filtering
 
-When joining the streaming 3-argument `vector_full_scan(table, column, query)` with `WHERE` and `LIMIT`, always include `ORDER BY v.distance`:
+Pass any GRDB `TableRecord & FetchableRecord` type with an optional `where` predicate (`Column` expression or `SQL` interpolation) to fetch typed records sorted by ascending distance:
+
+```swift
+struct Note: Codable, FetchableRecord, PersistableRecord, TableRecord, Sendable {
+    static let databaseTableName = "notes"
+    var id: String
+    var category: String
+    var embedding: Data
+}
+
+let results = try db.vectorFullScan(
+    Note.self,
+    column: "embedding",
+    query: query,
+    where: Column("category") == "work",
+    limit: 10
+)
+// results: [(record: Note, distance: Double)]
+```
+
+When writing raw SQL joins with the streaming 3-argument `vector_full_scan(table, column, query)` and `WHERE` + `LIMIT`, always include `ORDER BY v.distance`:
 
 ```swift
 let filteredIds = try String.fetchAll(

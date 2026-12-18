@@ -551,4 +551,108 @@ struct GRDBVectorTests {
             }
         }
     }
+
+    @Test("TableRecord typed scans with SQLSpecificExpressible filters and FetchableRecord VectorMatch")
+    func typedRecordScansAndFetchableMatch() throws {
+        struct Note: Codable, FetchableRecord, PersistableRecord, TableRecord, Sendable, Equatable {
+            static let databaseTableName = "typed_notes"
+            var id: String
+            var category: String
+            // User column named `distance` verifies scan alias never collides with record columns.
+            var distance: Double
+            var embedding: Data
+        }
+
+        var config = Configuration()
+        config.enableSQLiteVector()
+        let queue = try DatabaseQueue(configuration: config)
+
+        let dim = 16
+        try queue.write { db in
+            try db.create(table: Note.databaseTableName) { t in
+                t.primaryKey("id", .text)
+                t.column("category", .text).notNull()
+                t.column("distance", .double).notNull()
+                t.column("embedding", .blob).notNull()
+            }
+
+            func unitVector(_ primaryIndex: Int, secondary: Float = 0) -> Data {
+                var v = [Float](repeating: 0, count: dim)
+                v[primaryIndex] = 1
+                if secondary != 0 {
+                    v[(primaryIndex + 1) % dim] = secondary
+                }
+                return VectorEncoding.encodeFloat32(VectorEncoding.normalized(v))
+            }
+
+            let notes = [
+                Note(id: "n1", category: "work", distance: 100.0, embedding: unitVector(0)),
+                Note(id: "n2", category: "life", distance: 200.0, embedding: unitVector(0, secondary: 0.1)),
+                Note(id: "n3", category: "work", distance: 300.0, embedding: unitVector(1)),
+                Note(id: "n4", category: "work", distance: 400.0, embedding: unitVector(0, secondary: 0.3)),
+            ]
+            for note in notes {
+                try note.insert(db)
+            }
+
+            try db.initVector(
+                table: Note.databaseTableName,
+                column: "embedding",
+                options: VectorOptions(dimension: dim, type: .float32, distance: .cosine, normalized: true)
+            )
+
+            let query = unitVector(0)
+
+            // Unfiltered TableRecord full scan
+            let topAll = try db.vectorFullScan(Note.self, column: "embedding", query: query, limit: 2)
+            #expect(topAll.map(\.record.id) == ["n1", "n2"])
+            #expect(topAll[0].record.distance == 100.0)
+            #expect(topAll[0].distance < 1e-5)
+
+            // Filtered with GRDB Column expression
+            let workOnly = try db.vectorFullScan(
+                Note.self,
+                column: "embedding",
+                query: query,
+                where: Column("category") == "work",
+                limit: 2
+            )
+            #expect(workOnly.map(\.record.id) == ["n1", "n4"])
+            #expect(workOnly[0].distance <= workOnly[1].distance)
+            #expect(workOnly[1].record.distance == 400.0)
+
+            // Filtered with GRDB SQL interpolation
+            let sqlFiltered = try db.vectorFullScan(
+                Note.self,
+                column: "embedding",
+                query: query,
+                where: SQL("category = \("work") AND distance >= \(250.0)"),
+                limit: 2
+            )
+            #expect(sqlFiltered.map(\.record.id) == ["n4", "n3"])
+
+            // Quantized TableRecord scan with and without filter
+            #expect(try db.quantizeVector(table: Note.databaseTableName, column: "embedding") == 4)
+            let qWork = try db.vectorQuantizeScan(
+                Note.self,
+                column: "embedding",
+                query: query,
+                where: Column("category") == "work",
+                limit: 2
+            )
+            #expect(qWork.map(\.record.id) == ["n1", "n4"])
+
+            // VectorMatch conforms to FetchableRecord directly (supports cursor streaming)
+            let cursor = try VectorMatch.fetchCursor(
+                db,
+                sql: "SELECT rowid, distance FROM vector_full_scan(?, ?, ?, ?)",
+                arguments: [Note.databaseTableName, "embedding", query, 2]
+            )
+            var streamed: [VectorMatch] = []
+            while let match = try cursor.next() {
+                streamed.append(match)
+            }
+            #expect(streamed.map(\.rowid) == [1, 2])
+        }
+    }
 }
